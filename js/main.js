@@ -1,264 +1,166 @@
-import * as THREE from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { RGBELoader } from "three/addons/loaders/RGBELoader.js";
+import { initUI, METALS } from "./ui.js?v=2";
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const TAU = Math.PI * 2;
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
 
-/* ---------------- 3D ---------------- */
-const canvas = $("#watch");
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "high-performance" });
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
-renderer.outputColorSpace = THREE.SRGBColorSpace;
-canvas.setAttribute("role", "img");
-canvas.setAttribute("aria-label", "Золотые карманные часы крупным планом");
+/* Состояние сцены. cx, cy — центр часов в долях экрана; f — высота часов в долях высоты экрана. */
+const st = { cx: 0.72, cy: 0.5, f: 0.6, ry: -0.5, rx: 0.12, rz: 0.04, night: 0, spin: 0 };
+let scene3d = null; // появится, если WebGL запустился
+window.__saat = { st }; // для отладки в консоли
+let dirty = true;
+const mark = () => (dirty = true);
 
-const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(28, 1, 0.1, 50);
-camera.position.set(0, 0, 8);
-const key = new THREE.DirectionalLight(0xfff4e2, 0.9);
-key.position.set(-3, 4, 5);
-scene.add(key);
-
-const pivot = new THREE.Group(); // вращаем это
-scene.add(pivot);
-
-// состояние сцены, которое двигает прокрутка
-const st = { ry: -0.5, rx: 0.12, rz: 0.04, x: 0.42, y: 0, z: 0, spin: 0, night: 0 };
-const intro = { k: reduce ? 1 : 0 };
-let hands = {}, metalMat = null, glassMat = null, ready = false, mobile = false;
-const metal = { mix: 0, tint: new THREE.Color(1, 1, 1) };
-
-function size() {
-  const w = canvas.clientWidth, h = canvas.clientHeight;
-  mobile = w < 760;
-  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, mobile ? 1.5 : 2));
-  renderer.setSize(w, h, false);
-  camera.aspect = w / h;
-  camera.fov = mobile ? 34 : 28;
-  camera.updateProjectionMatrix();
-  if (glassMat) tuneGlass();
-}
-size();
-
-function tuneGlass() { // чистое стекло: только отражения студии, без мутного преломления
-  glassMat.transmission = 0;
-  glassMat.transparent = true;
-  glassMat.opacity = 0.14;
-  glassMat.roughness = 0.03;
-  glassMat.metalness = 0;
-  glassMat.envMapIntensity = 1.6;
-  glassMat.depthWrite = false;
-  glassMat.needsUpdate = true;
-}
-
-const pmrem = new THREE.PMREMGenerator(renderer);
-Promise.all([
-  new RGBELoader().loadAsync("assets/studio_small_09_1k.hdr"),
-  new GLTFLoader().loadAsync("assets/pocket_watch_2k.glb"),
-]).then(([hdr, gltf]) => {
-  scene.environment = pmrem.fromEquirectangular(hdr).texture;
-  scene.environmentIntensity = 1.15;
-  hdr.dispose();
-
-  const model = gltf.scene;
-  const S = 2.35 / 0.0756; // высота часов на экране ≈ 2.35 единицы
-  model.scale.setScalar(S);
-  model.position.y = -0.0088 * S; // центр предмета, а не ось стрелок
-  pivot.add(model);
-
-  model.traverse((o) => {
-    if (o.name === "pocket_watch_hand_hours") hands.h = o;
-    if (o.name === "pocket_watch_hand_minutes") hands.m = o;
-    if (o.name === "pocket_watch_hand_secondes") hands.s = o;
-    if (o.isMesh) {
-      const m = o.material;
-      if (m.name === "pocket_watch_glass") glassMat = m;
-      else if (m.name === "pocket_watch" && !metalMat) metalMat = m;
-      if (m.map) m.map.anisotropy = 8;
-    }
-  });
-  if (glassMat) tuneGlass();
-  if (metalMat) tintable(metalMat);
-
-  ready = true;
-  canvas.classList.add("ready");
-  $("#loading").classList.add("done");
-  if (!reduce) gsap.to(intro, { k: 1, duration: 2.2, ease: "power3.out" });
-  ScrollTrigger.refresh();
-}).catch((e) => {
-  console.error(e);
-  $("#loading").classList.add("done");
+/* ---------- интерфейс (работает и без 3D) ---------- */
+let pendingMetal = METALS[0], pendingText = "";
+initUI({
+  onMetal: (m) => { pendingMetal = m; scene3d && scene3d.setMetal(m); },
+  onEngrave: (t) => { pendingText = t; scene3d && scene3d.setEngraving(t); },
 });
 
-// перекраска металла прямо в шейдере: золото → серебро / розовое / воронёное
-function tintable(mat) {
-  mat.onBeforeCompile = (sh) => {
-    sh.uniforms.uMix = { value: 0 };
-    sh.uniforms.uTint = { value: metal.tint };
-    mat.userData.sh = sh;
-    sh.fragmentShader = sh.fragmentShader
-      .replace("#include <common>", "#include <common>\nuniform float uMix; uniform vec3 uTint;")
-      // красим только «цветной» металл: светлый кремовый циферблат почти не насыщен и остаётся как есть
-      .replace("#include <map_fragment>", "#include <map_fragment>\nvec3 c0 = diffuseColor.rgb;\nfloat mx = max(c0.r, max(c0.g, c0.b)), mn = min(c0.r, min(c0.g, c0.b));\nfloat sat = (mx - mn) / max(mx, 1e-3);\nfloat lum = dot(c0, vec3(.299,.587,.114));\ndiffuseColor.rgb = mix(c0, clamp(lum * uTint, 0., 1.), uMix * smoothstep(.16, .34, sat));");
-  };
-  mat.needsUpdate = true;
-}
-
-/* время на часах */
-const nowEl = $("#nowTime");
-let lastMin = -1;
-function setHands(spinHours) {
-  const d = new Date();
-  const sec = d.getSeconds() + d.getMilliseconds() / 1000;
-  const min = d.getMinutes() + sec / 60 + spinHours * 60;
-  const hr = (d.getHours() % 12) + min / 60;
-  if (hands.s) hands.s.rotation.z = -(sec / 60) * TAU;
-  if (hands.m) hands.m.rotation.z = -(min / 60) * TAU;
-  if (hands.h) hands.h.rotation.z = -(hr / 12) * TAU;
-  if (d.getMinutes() !== lastMin) {
-    lastMin = d.getMinutes();
-    nowEl.textContent = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-  }
-}
-
-/* кадр */
-const sky = $("#sky");
-let nightShown = -1;
-function frame(t) {
-  requestAnimationFrame(frame);
-  setHands(st.spin);
-  if (!ready) return;
-  const k = intro.k;
-  const sway = reduce ? 0 : Math.sin(t / 2600) * 0.05 * (1 - Math.min(1, st.spin / 3));
-  pivot.rotation.set(st.rx, st.ry + sway - (1 - k) * 1.1, st.rz);
-  const depth = camera.position.z - (st.z - (1 - k) * 1.6);
-  const halfH = Math.tan((camera.fov * Math.PI) / 360) * depth, halfW = halfH * camera.aspect;
-  pivot.position.set(mobile ? 0 : st.x * halfW, mobile ? halfH * 0.36 + st.y * halfH : st.y * halfH, st.z - (1 - k) * 1.6);
-  const sh = metalMat && metalMat.userData.sh;
-  if (sh) sh.uniforms.uMix.value = metal.mix;
-  scene.environmentIntensity = 1.15 + st.night * 0.55; // ночью чуть больше света студии, чтобы золото не темнело
-  key.intensity = 0.9 + st.night * 0.6;
-  const n = Math.round(st.night * 100) / 100;
-  if (n !== nightShown) {
-    nightShown = n;
-    sky.style.setProperty("--night-k", n);
-    document.body.classList.toggle("is-night", n > 0.5);
-  }
-  renderer.render(scene, camera);
-}
-requestAnimationFrame(frame);
-addEventListener("resize", size);
-
-/* ---------------- прокрутка ---------------- */
-// положение часов в каждой главе (x — доля половины ширины экрана, z — ближе к камере)
-const KEYS = {
-  hero:  { ry: -0.5, rx: 0.12, rz: 0.04, x: 0.42, y: 0, z: 0, night: 0 },
-  time:  { ry: -0.06, rx: 0.02, rz: 0, x: 0.36, y: -0.05, z: 3.2, night: 0 },
-  glass: { ry: 1.32, rx: -0.12, rz: 0.06, x: 0.4, y: 0, z: 1.2, night: 0.15 },
-  back:  { ry: Math.PI, rx: 0.06, rz: -0.05, x: 0.4, y: 0, z: 1.6, night: 1 },
-  metal: { ry: TAU - 0.5, rx: 0.16, rz: 0.03, x: 0.42, y: 0, z: 0.4, night: 1 },
-  visit: { ry: TAU - 0.22, rx: 0.1, rz: 0, x: 0.46, y: 0.05, z: -1.4, night: 1 },
+/* ---------- кадрирование: где и какого размера часы в каждой главе ---------- */
+const ROT = {
+  hero:  { ry: -0.5, rx: 0.12, rz: 0.04 },
+  time:  { ry: 0, rx: 0, rz: 0 },
+  glass: { ry: 1.3, rx: -0.1, rz: 0.06 },
+  back:  { ry: Math.PI, rx: 0.02, rz: 0 },
+  metal: { ry: TAU - 0.5, rx: 0.16, rz: 0.03 },
+  visit: { ry: TAU - 0.25, rx: 0.1, rz: 0 },
 };
-const MOBILE_Z = { hero: -0.6, time: 1.6, glass: -0.6, back: 0.4, metal: -0.3, visit: -3.2 };
+const ASPECT = { hero: 0.8, time: 0.76, glass: 0.42, back: 0.76, metal: 0.8, visit: 0.78 }; // ширина/высота силуэта
+const NIGHT = { hero: 0, time: 0, glass: 0.45, back: 1, metal: 1, visit: 1 };
 
-function keyFor(name) {
-  const k = { ...KEYS[name] };
-  if (mobile) { k.z = MOBILE_Z[name]; k.y = 0; }
-  return k;
+function frameFor(name) {
+  const W = innerWidth, H = innerHeight, mobile = W < 760;
+  const head = mobile ? 96 : 84, a = ASPECT[name];
+  let cx, cy, f;
+  if (mobile) {
+    // часы — в верхней части, текст — снизу
+    const top = head + 8, bottom = H * (name === "visit" ? 0.3 : name === "back" || name === "time" ? 0.56 : 0.5);
+    f = Math.min((bottom - top) / H, (W * 0.84) / (a * H));
+    cx = 0.5; cy = (top + bottom) / 2 / H;
+  } else if (name === "time" || name === "back") {
+    // кинокадр: часы по центру, текст под ними
+    const textH = name === "back" ? 250 : 200, top = head + 10, bottom = H - textH - 30;
+    f = Math.min((bottom - top) / H, 0.8);
+    cx = 0.5; cy = (top + bottom) / 2 / H;
+  } else {
+    // текст слева, часы — в свободной правой части
+    const copy = $(`.ch[data-ch="${name}"] .copy`);
+    const left = (copy ? copy.getBoundingClientRect().right : W * 0.45) + 48, right = W - Math.max(24, W * 0.05);
+    const want = { hero: 0.66, glass: 0.7, metal: 0.62, visit: 0.5 }[name];
+    f = Math.min(want, ((right - left) * 0.94) / (a * H), (H - head - 50) / H);
+    cx = (left + right) / 2 / W; cy = (head + H) / 2 / H;
+  }
+  return { cx, cy, f, ...ROT[name], night: NIGHT[name] };
+}
+
+/* ---------- прокрутка: одна шкала на всю историю ---------- */
+let tl = null, lastW = 0, lastH = 0;
+function buildTimeline() {
+  if (!window.gsap) return;
+  const story = $(".story"), secs = $$(".ch");
+  const total = story.offsetHeight - innerHeight;
+  const at = (px) => clamp(px / total);
+  const progress = tl ? tl.scrollTrigger.progress : null;
+  if (tl) { tl.scrollTrigger.kill(); tl.kill(); }
+  lastW = innerWidth; lastH = innerHeight;
+  const first = frameFor("hero");
+  Object.assign(st, first);
+  tl = gsap.timeline({ defaults: { ease: "power1.inOut" }, paused: true, onUpdate: mark });
+  tl.set(st, { ...first, spin: 0 }, 0);
+  secs.forEach((sec, i) => {
+    if (i === 0) return;
+    const name = sec.dataset.ch, top = sec.offsetTop - story.offsetTop;
+    const s = at(top - innerHeight), e = at(top - innerHeight * 0.12);
+    tl.to(st, { ...frameFor(name), duration: Math.max(0.001, e - s) }, s);
+    if (name === "time") {
+      // сначала время можно прочитать, потом проходит день (10 часов) и вечереет
+      const a = at(top + innerHeight * 0.15), b = at(top + sec.offsetHeight - innerHeight); // кончается ровно там, где начинается следующая глава
+      tl.to(st, { spin: 10, ease: "power1.in", duration: b - a }, a);
+      tl.to(st, { night: 0.4, ease: "none", duration: b - a }, a);
+    }
+  });
+  tl.to({}, { duration: Math.max(0, 1 - tl.duration()) }); // шкала = вся прокрутка
+  if (reduce) {
+    // без анимации: каждая глава сразу в своём виде
+    secs.forEach((sec) => ScrollTrigger.create({ trigger: sec, start: "top 55%", end: "bottom 55%",
+      onToggle: (self) => { if (self.isActive) { Object.assign(st, frameFor(sec.dataset.ch)); mark(); } } }));
+    return;
+  }
+  ScrollTrigger.create({ trigger: story, start: "top top", end: "bottom bottom", scrub: 1, animation: tl });
+  if (progress != null) tl.progress(progress);
 }
 
 function initScroll() {
   gsap.registerPlugin(ScrollTrigger);
+  ScrollTrigger.config({ ignoreMobileResize: true });
   if (!reduce && window.Lenis) {
     const lenis = new Lenis({ anchors: true, lerp: 0.09 });
     lenis.on("scroll", ScrollTrigger.update);
     gsap.ticker.add((t) => lenis.raf(t * 1000));
     gsap.ticker.lagSmoothing(0);
   }
-  const sections = $$(".ch");
-  Object.assign(st, keyFor("hero"));
-  sections.forEach((sec, i) => {
-    if (i === 0) return;
-    const name = sec.dataset.ch, prev = sections[i - 1].dataset.ch;
-    if (reduce) {
-      ScrollTrigger.create({ trigger: sec, start: "top 60%", onEnter: () => Object.assign(st, keyFor(name)), onLeaveBack: () => Object.assign(st, keyFor(prev)) });
-      return;
-    }
-    gsap.fromTo(st, keyFor(prev), {
-      ...keyFor(name), ease: "power1.inOut", immediateRender: false,
-      scrollTrigger: { trigger: sec, start: "top bottom", end: "top 15%", scrub: 1, invalidateOnRefresh: true },
-    });
+  buildTimeline();
+  // текст главы гаснет, когда сам подходит к шапке
+  if (!reduce) $$(".ch:not(.ch-center) .copy").forEach((c) => gsap.to(c, { opacity: 0, ease: "none", scrollTrigger: { trigger: c, start: "top 22%", end: "top 2%", scrub: true } }));
+  let t;
+  addEventListener("resize", () => {
+    clearTimeout(t);
+    t = setTimeout(() => {
+      // адресная строка телефона меняет высоту чуть-чуть — это не повод всё пересчитывать
+      if (innerWidth !== lastW || Math.abs(innerHeight - lastH) > 140) { buildTimeline(); ScrollTrigger.refresh(); }
+      scene3d && scene3d.resize(); mark();
+    }, 150);
   });
-  // стрелки «проматывают день», пока листаешь главу о времени
-  const timeSec = $('[data-ch="time"]');
-  if (reduce) st.spin = 0;
-  else gsap.fromTo(st, { spin: 0 }, { spin: 24, ease: "none", immediateRender: false, scrollTrigger: { trigger: timeSec, start: "top 40%", end: "bottom top", scrub: 1.5 } });
-  // текст глав слегка гаснет, уходя наверх
-  if (!reduce) sections.forEach((sec) => {
-    gsap.to($(".copy", sec), { opacity: 0.0, ease: "none", scrollTrigger: { trigger: sec, start: "bottom 55%", end: "bottom 15%", scrub: true } });
-  });
-  addEventListener("resize", () => ScrollTrigger.refresh());
+  document.fonts && document.fonts.ready.then(() => { buildTimeline(); ScrollTrigger.refresh(); });
 }
-
-/* ---------------- металл ---------------- */
-const METALS = [
-  { n: "Золото", c: "#c9a25a", tint: [1, 1, 1], mix: 0, price: "18 000" },
-  { n: "Серебро", c: "#c9ced2", tint: [1.62, 1.66, 1.72], mix: 1, price: "14 000" },
-  { n: "Розовое золото", c: "#d6a08c", tint: [1.9, 1.32, 1.18], mix: 1, price: "19 500" },
-  { n: "Воронёная сталь", c: "#2c333b", tint: [0.16, 0.19, 0.25], mix: 1, price: "16 000" },
-];
-const box = $("#metals");
-box.innerHTML = METALS.map((m, i) => `<button type="button" class="metal" role="radio" aria-checked="${i === 0}" data-i="${i}"><i style="background:${m.c}"></i>${m.n}</button>`).join("");
-function pickMetal(i) {
-  const m = METALS[i];
-  $$(".metal", box).forEach((b, j) => { b.setAttribute("aria-checked", j === i); b.tabIndex = j === i ? 0 : -1; });
-  $("#metalName").textContent = m.n;
-  $("#metalPrice").textContent = m.price;
-  const to = new THREE.Color(...m.tint);
-  if (reduce || !window.gsap) { metal.tint.copy(to); metal.mix = m.mix; return; }
-  // из золота — плавно наращиваем смешивание; между не-золотыми — плавно меняем оттенок
-  if (metal.mix === 0) metal.tint.copy(to);
-  gsap.to(metal.tint, { r: to.r, g: to.g, b: to.b, duration: 0.9, ease: "power2.inOut" });
-  gsap.to(metal, { mix: m.mix, duration: 0.9, ease: "power2.inOut" });
-}
-box.addEventListener("click", (e) => { const b = e.target.closest(".metal"); if (b) pickMetal(+b.dataset.i); });
-box.addEventListener("keydown", (e) => { // стрелки переключают, как в обычной радиогруппе
-  const cur = $$(".metal", box).findIndex((b) => b.getAttribute("aria-checked") === "true");
-  const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
-  if (!d) return;
-  e.preventDefault();
-  const n = (cur + d + METALS.length) % METALS.length;
-  pickMetal(n); $$(".metal", box)[n].focus();
-});
-$$(".metal", box).forEach((b, j) => (b.tabIndex = j === 0 ? 0 : -1));
-
-/* ---------------- форма (демо) ---------------- */
-const form = $("#form");
-const F = { name: form.elements.namedItem("name"), phone: form.elements.namedItem("phone") };
-form.addEventListener("input", (e) => {
-  if (e.target === F.name || e.target === F.phone) { e.target.removeAttribute("aria-invalid"); $("#e-" + e.target.name).textContent = ""; }
-  $("#done").textContent = "";
-});
-form.addEventListener("submit", (e) => {
-  e.preventDefault();
-  const errs = {
-    name: F.name.value.trim() ? "" : "Напишите, как к вам обращаться.",
-    phone: F.phone.value.replace(/\D/g, "").length >= 9 ? "" : "Нужен номер, чтобы мастер перезвонил.",
-  };
-  let first = null;
-  for (const k of ["name", "phone"]) {
-    $("#e-" + k).textContent = errs[k];
-    if (errs[k]) { F[k].setAttribute("aria-invalid", "true"); first = first || F[k]; } else F[k].removeAttribute("aria-invalid");
-  }
-  if (first) { first.focus(); return; }
-  $("#done").textContent = `Спасибо, ${F.name.value.trim()}! Это демо: в настоящей мастерской вам бы перезвонили.`;
-  form.reset();
-});
-
-// GSAP и Lenis грузятся с defer — ждём их
 if (window.gsap && window.ScrollTrigger) initScroll();
 else addEventListener("DOMContentLoaded", initScroll);
+
+/* ---------- 3D (если не получится — сайт работает без него) ---------- */
+import("./watch3d.js?v=2")
+  .then((m) => m.createWatch($("#watch"), { reduce, onProgress: (p) => $("#loadArc").style.strokeDashoffset = 100 - p * 100 }))
+  .then((w) => {
+    scene3d = w;
+    w.setMetal(pendingMetal); w.setEngraving(pendingText);
+    $("#watch").classList.add("ready");
+    $("#loading").classList.add("done");
+    mark();
+  })
+  .catch((e) => {
+    console.warn("3D недоступно:", e);
+    $("#loading").classList.add("done");
+    document.body.classList.add("no-3d");
+  });
+
+/* ---------- кадр: рисуем только когда что-то изменилось ---------- */
+const sky = $("#sky"), shadow = $("#shadow"), nowEl = $("#nowTime");
+let lastStep = -1, lastMin = -1, nightShown = -1;
+function loop() {
+  requestAnimationFrame(loop);
+  const d = new Date();
+  const step = Math.floor((d.getSeconds() * 1000 + d.getMilliseconds()) / 166); // секундная стрелка: 6 шагов в секунду
+  if (step !== lastStep) { lastStep = step; dirty = true; }
+  if (d.getMinutes() !== lastMin) { lastMin = d.getMinutes(); nowEl.textContent = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }); }
+  if (scene3d && scene3d.dirty) dirty = true;
+  if (!dirty) return;
+  dirty = false;
+  const n = Math.round(st.night * 100) / 100;
+  if (n !== nightShown) {
+    nightShown = n;
+    sky.style.setProperty("--night-k", n);
+    document.body.classList.toggle("is-night", n > 0.55);
+  }
+  sky.style.setProperty("--gx", (st.cx * 100).toFixed(1) + "%");
+  sky.style.setProperty("--gy", (st.cy * 100).toFixed(1) + "%");
+  // мягкая тень под часами днём
+  const H = innerHeight, W = innerWidth, hpx = st.f * H;
+  shadow.style.transform = `translate(${(st.cx * W - hpx * 0.32).toFixed(1)}px, ${(st.cy * H + hpx * 0.5).toFixed(1)}px)`;
+  shadow.style.width = (hpx * 0.64).toFixed(1) + "px";
+  shadow.style.opacity = ((1 - st.night) * 0.55 * (scene3d ? 1 : 0)).toFixed(2);
+  if (scene3d) scene3d.render(st, d);
+}
+requestAnimationFrame(loop);

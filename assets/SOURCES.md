@@ -41,3 +41,6 @@
   - `pocket_watch` — PBR metal/rough: baseColor + ARM (metallicRoughness, AO в R-канале той же текстуры, но не подключена как occlusion) + normal.
   - `pocket_watch_glass` — alphaMode BLEND, baseColorFactor (1,1,1,0.3), roughness-текстура, `KHR_materials_transmission`.
 - Расширения: `KHR_materials_transmission` (three.js GLTFLoader поддерживает).
+
+## Оптимизация (сайт)
+- watch-2k.glb (1,5 МБ) и watch-1k.glb (0,7 МБ): текстуры пересжаты в JPEG, карта шероховатости стекла убрана, на циферблате убраны серые разводы, с корпуса частично убрана тёмная грязь. Геометрия без изменений.
